@@ -1,0 +1,129 @@
+name: DeepSeek single lecture
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: deepseek-single-test
+  cancel-in-progress: false
+jobs:
+  test:
+    if: github.ref == 'refs/heads/main' && github.actor == github.repository_owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Prepare dependencies and pinned upstream UIS support
+        run: |
+          set -eu
+          python -m pip install -r requirements.txt
+          sudo apt-get update -qq
+          sudo apt-get install -y ffmpeg
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/LeafCreeper/Fudan_iCourse_Subscriber/02664ca914b2ed75e12b4d33fde14719158660c3/src/api/webvpn.py -o src/webvpn.py
+          test "$(git hash-object src/webvpn.py)" = "f19cc341253a486557a1cdb3dd8c9bb93796ddf7"
+          sed -i 's/from src.runtime import config/from src import config/' src/webvpn.py
+      - name: Cache ASR models
+        id: cache-models
+        uses: actions/cache@v4
+        with:
+          path: |
+            sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/
+            silero_vad.onnx
+          key: asr-models-sensevoice-2024-07-17
+
+      - name: Download ASR models
+        if: steps.cache-models.outputs.cache-hit != 'true'
+        run: |
+          wget -q https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17.tar.bz2
+          tar xf sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17.tar.bz2
+          rm sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17.tar.bz2
+          wget -q https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx
+      - name: Test one recording without storing course data
+        env:
+          StuId: ${{ secrets.STUID }}
+          UISPsw: ${{ secrets.UISPSW }}
+          UIS_TOTP_SECRET: ${{ secrets.UIS_TOTP_SECRET }}
+          COURSE_IDS: ${{ secrets.COURSE_IDS }}
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+          SMTP_EMAIL: ${{ secrets.SMTP_EMAIL }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          RECEIVER_EMAIL: ${{ secrets.RECEIVER_EMAIL }}
+        shell: python
+        run: |
+          import os, sys, contextlib, smtplib, ssl
+          from email.message import EmailMessage
+          sys.path.insert(0, os.getcwd())
+          from src import config
+          from src.webvpn import WebVPNSession
+          from src.icourse import ICourseClient
+          from src.transcriber import Transcriber, IncompleteAudioError
+          from src.summarizer import SYSTEM_PROMPT
+          from openai import OpenAI
+
+          def stage(name):
+              print(name, file=sys.__stdout__, flush=True)
+
+          def test():
+              config.TOTP_SECRET = os.environ['UIS_TOTP_SECRET'].strip()
+              cid = config.COURSE_IDS[0]
+              ai = OpenAI(api_key=os.environ['DEEPSEEK_API_KEY'].strip(),
+                          base_url='https://api.deepseek.com', timeout=180, max_retries=0)
+              if 'deepseek-flash' not in [m.id for m in ai.models.list().data]:
+                  raise RuntimeError()
+              stage('DeepSeek available. Signing in to UIS')
+              vpn = WebVPNSession()
+              vpn.login()
+              vpn.authenticate_icourse()
+              c = ICourseClient(vpn)
+              if not c.get_userinfo():
+                  raise RuntimeError()
+              stage('Signed in. Checking first course')
+              course = c.get_course_detail(cid)
+              lecture = next(x for x in course['lectures'] if x.get('has_playback'))
+              asr = Transcriber()
+              for attempt in range(1,4):
+                  stage(f'Transcribing one recording. Attempt {attempt}')
+                  url = c.get_video_url(cid, str(lecture['sub_id']))
+                  if not url:
+                      raise RuntimeError()
+                  stream, headers = c.get_stream_params(url)
+                  try:
+                      text = asr.transcribe_url(stream, http_headers=headers)
+                  except IncompleteAudioError as err:
+                      stage(f'Incomplete audio: {err.actual_duration:.0f}/{err.expected_duration:.0f} seconds')
+                      if attempt == 3:
+                          raise
+                      continue
+                  if not asr._media_duration or not text.strip():
+                      raise RuntimeError()
+                  break
+              stage('Audio passed duration check. Generating one summary')
+              result = ai.chat.completions.create(model='deepseek-flash', max_tokens=8192,
+                  extra_body={'thinking':{'type':'disabled'}},
+                  messages=[{'role':'system','content':SYSTEM_PROMPT},
+                            {'role':'user','content':course['title']+'\n'+text}])
+              choice = result.choices[0]
+              if choice.finish_reason != 'stop' or not choice.message.content.strip():
+                  raise RuntimeError()
+              stage('Summary complete. Sending email')
+              mail = EmailMessage()
+              mail['From'], mail['To'] = config.SMTP_EMAIL, config.RECEIVER_EMAIL
+              mail['Subject'] = '[iCourse] '+course['title']+' '+str(lecture.get('date',''))
+              mail.set_content(choice.message.content)
+              with smtplib.SMTP_SSL(config.SMTP_HOST, config.SMTP_PORT, timeout=45,
+                                    context=ssl.create_default_context()) as server:
+                  server.login(config.SMTP_EMAIL, config.SMTP_PASSWORD)
+                  server.send_message(mail)
+              stage('SMTP accepted one message')
+
+          with open(os.devnull,'w') as sink, contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
+              try:
+                  test()
+              except Exception as exc:
+                  stage('Stopped: '+type(exc).__name__)
+                  raise SystemExit(1) from None
