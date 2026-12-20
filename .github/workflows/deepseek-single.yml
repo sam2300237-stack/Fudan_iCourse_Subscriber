@@ -78,7 +78,9 @@ jobs:
               stage('DeepSeek available. Signing in to UIS')
               vpn = WebVPNSession()
               vpn.login()
+              stage('WebVPN login finished. Beginning iCourse CAS')
               vpn.authenticate_icourse()
+              stage('CAS completed. Checking iCourse account')
               c = ICourseClient(vpn)
               if not c.get_userinfo():
                   raise RuntimeError()
@@ -125,5 +127,9 @@ jobs:
               try:
                   test()
               except Exception as exc:
+                  import traceback
+                  for frame in traceback.extract_tb(exc.__traceback__):
+                      if os.path.basename(frame.filename) in ('webvpn.py', 'icourse.py','transcriber.py'):
+                          stage(f'Location: {os.path.basename(frame.filename)} line {frame.lineno}')
                   stage('Stopped: '+type(exc).__name__)
                   raise SystemExit(1) from None
