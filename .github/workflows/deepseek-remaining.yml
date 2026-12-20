@@ -8,7 +8,7 @@ on:
         default: deepseek-v4-pro
         options: [deepseek-v4-pro, deepseek-flash]
       subset:
-        description: 'Optional retry positions within the remaining 14, e.g. 2,5'
+        description: 'Retry only selected course numbers 1-15, e.g. 2,5. Lecture 1 is transcript only'
         type: string
         required: false
 permissions:
@@ -89,13 +89,13 @@ jobs:
               if len(first) != 1 or len(unique) != 15 or first[0] != next(iter(unique)):
                   stage('Selection changed. No processing')
                   raise RuntimeError()
-              del unique[first[0]]
+              original = unique.pop(first[0])
               rest = sorted(unique.values(), key=lambda x: (tuple(map(int,x['date'].split('-'))), str(x['sub_id'])))
               raw = os.environ.get('SUBSET','').strip()
-              slots = set(map(int,raw.split(','))) if raw else set(range(1,15))
-              if not slots <= set(range(1,15)):
+              slots = set(map(int,raw.split(','))) if raw else set(range(1,16))
+              if not slots <= set(range(1,16)):
                   raise ValueError()
-              return [(i,x) for i,x in enumerate(rest,1) if i in slots]
+              return [(i,x) for i,x in enumerate([original]+rest,1) if i in slots]
 
           def connect():
               for attempt in range(2):
@@ -124,15 +124,15 @@ jobs:
               c = connect()
               course = c.get_course_detail(cid)
               items = select(cid, course['lectures'])
-              stage(f'First excluded. Selected {len(items)}. Model {model}')
+              stage(f'First lecture transcript only. Selected {len(items)}. Model {model}')
               asr = Transcriber()
               failed = []
               for i, lecture in items:
-                  stage(f'Position {i}/14')
+                  stage(f'Position {i}/15')
                   try:
                       if not c.check_alive():
                           c = connect()
-                      process(c, cid, course, lecture, asr, ai, model)
+                      process(c, cid, course, lecture, asr, ai, model, i)
                       stage(f'Accepted position {i}')
                   except Exception as exc:
                       failed.append(i)
@@ -144,7 +144,7 @@ jobs:
                   raise RuntimeError()
               stage('All selected messages accepted')
 
-          def process(c, cid, course, lecture, asr, ai, model):
+          def process(c, cid, course, lecture, asr, ai, model, i):
               for attempt in range(1,4):
                   stage(f'Transcribing one recording. Attempt {attempt}')
                   url = c.get_video_url(cid, str(lecture['sub_id']))
@@ -161,19 +161,28 @@ jobs:
                   if not asr._media_duration or not text.strip():
                       raise RuntimeError()
                   break
-              stage('Audio passed duration check. Generating one summary')
-              result = ai.chat.completions.create(model=model, max_tokens=12288,
-                  extra_body={'thinking':{'type':'disabled'}},
-                  messages=[{'role':'system','content':SYSTEM_PROMPT},
-                            {'role':'user','content':course['title']+'\n'+text}])
-              choice = result.choices[0]
-              if choice.finish_reason != 'stop' or not choice.message.content.strip():
-                  raise RuntimeError()
-              stage(f'Summary complete. Model {result.model}. Sending email')
+              if i == 1:
+                  stage('First recording: transcript only, no summary request')
+                  body = '第一节课的原始语音转写见附件。课堂笔记已单独发送。'
+              else:
+                  stage('Audio passed duration check. Generating one summary')
+                  result = ai.chat.completions.create(model=model, max_tokens=12288,
+                      extra_body={'thinking':{'type':'disabled'}},
+                      messages=[{'role':'system','content':SYSTEM_PROMPT},
+                                {'role':'user','content':course['title']+'\n'+text}])
+                  choice = result.choices[0]
+                  if choice.finish_reason != 'stop' or not choice.message.content.strip():
+                      raise RuntimeError()
+                  stage(f'Summary complete. Model {result.model}. Sending email')
+                  body = choice.message.content
               mail = EmailMessage()
               mail['From'], mail['To'] = config.SMTP_EMAIL, config.RECEIVER_EMAIL
-              mail['Subject'] = '[iCourse] '+course['title']+' '+str(lecture.get('date',''))
-              mail.set_content(choice.message.content)
+              date = str(lecture.get('date','')).replace('/','-')
+              kind = '转写原稿' if i == 1 else '课堂笔记与转写原稿'
+              mail['Subject'] = f"[iCourse] {course['title']} {date} · {kind}"
+              mail.set_content(body)
+              mail.add_attachment(text.encode('utf-8'), maintype='text', subtype='plain',
+                                  params={'charset':'utf-8'}, filename=f'lecture-{i:02d}-{date}.txt')
               with smtplib.SMTP_SSL(config.SMTP_HOST, config.SMTP_PORT, timeout=45,
                                     context=ssl.create_default_context()) as server:
                   server.login(config.SMTP_EMAIL, config.SMTP_PASSWORD)
